@@ -55,7 +55,12 @@ PLAYERS = 2
 # ago lists its maps but carries no ratings yet (measured 0/30 mid-matchday,
 # 30/30 from ~2 days back). Sampling only settled matches keeps the thresholds
 # strict instead of loosening them into uselessness.
-MIN_AGE_HOURS = 24
+#
+# 24h was too optimistic: the 2026-11-29 run sampled two ~1-day-old matches,
+# found ratings on neither (40/80) and filed #254, yet both were fully rated
+# hours later. Publication can lag past a day, so wait three. A real break still
+# shows as 0% on every sampled match, which is what the threshold is for.
+MIN_AGE_HOURS = 72
 
 
 @dataclass(frozen=True)
@@ -355,9 +360,15 @@ def select_settled(
     return settled
 
 
-async def _collect_live() -> dict[str, list[dict]]:
-    """Sample the live API and return ``{endpoint label: records}``."""
+async def _collect_live() -> tuple[dict[str, list[dict]], dict]:
+    """Sample the live API.
+
+    Returns ``({endpoint label: records}, meta)`` where ``meta`` records what
+    was sampled — chiefly each match's age stamp, so a coverage failure can be
+    told apart from stats that simply had not been published yet.
+    """
     collected: dict[str, list[dict]] = {spec.label: [] for spec in SPECS}
+    meta: dict = {"match_ages": {}}
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test", timeout=180
     ) as client:
@@ -368,6 +379,11 @@ async def _collect_live() -> dict[str, list[dict]]:
         collected["match results"] = results
 
         match_ids = select_settled(results)
+        meta["match_ages"] = {
+            str(r.get("match_id")): r.get("time_completed")
+            for r in results
+            if str(r.get("match_id")) in match_ids
+        }
         team_ids: list[str] = []
         player_ids: list[str] = []
 
@@ -423,10 +439,14 @@ async def _collect_live() -> dict[str, list[dict]]:
             e for e in _segments(events_payload) if isinstance(e, dict)
         ]
 
-    return collected
+    return collected, meta
 
 
-def _write_report(all_coverage: list[Coverage], collected: dict[str, list[dict]]) -> None:
+def _write_report(
+    all_coverage: list[Coverage],
+    collected: dict[str, list[dict]],
+    meta: dict | None = None,
+) -> None:
     if not REPORT_PATH:
         return
     report = {
@@ -444,6 +464,9 @@ def _write_report(all_coverage: list[Coverage], collected: dict[str, list[dict]]
             for item in all_coverage
         ],
         "sampled": {label: len(records) for label, records in collected.items()},
+        # A coverage failure on a freshly-played match is usually stats that
+        # were not published yet, so record how old each sampled match was.
+        "sampled_match_ages": dict((meta or {}).get("match_ages") or {}),
         "failures": [
             {"endpoint": item.endpoint, "field": item.field,
              "present": item.present, "total": item.total,
@@ -459,13 +482,17 @@ def _write_report(all_coverage: list[Coverage], collected: dict[str, list[dict]]
 )
 def test_live_field_coverage():
     """Every declared field still carries data on the live vlr.gg API."""
-    collected = asyncio.run(_collect_live())
+    collected, meta = asyncio.run(_collect_live())
 
     all_coverage: list[Coverage] = []
     for label, records in collected.items():
         all_coverage.extend(coverage(records, SPEC_BY_LABEL[label]))
 
-    _write_report(all_coverage, collected)
+    _write_report(all_coverage, collected, meta)
+
+    print("\nsampled match ages:")
+    for match_id, stamp in (meta.get("match_ages") or {}).items():
+        print(f"  {match_id}: {stamp}")
 
     print("\nfield coverage:")
     for item in all_coverage:
@@ -498,8 +525,21 @@ def test_select_settled_skips_fresh_matches_and_respects_limit():
         {"match_id": "6", "time_completed": "unknown"},
     ]
 
-    assert select_settled(results, limit=2) == ["3", "4"]
-    assert select_settled(results, limit=10) == ["3", "4", "5"]
+    assert select_settled(results, min_age_hours=24, limit=2) == ["3", "4"]
+    assert select_settled(results, min_age_hours=24, limit=10) == ["3", "4", "5"]
+
+
+def test_default_settle_window_rejects_matches_under_three_days():
+    """#254: a ~1-day-old match had no ratings yet, so 24h is not enough."""
+    results = [
+        {"match_id": "fresh", "time_completed": "1d 0h ago"},
+        {"match_id": "lagging", "time_completed": "2d 0h ago"},
+        {"match_id": "settled", "time_completed": "4d 0h ago"},
+    ]
+
+    assert select_settled(results) == ["settled"]
+    assert age_hours("3d 0h ago") >= MIN_AGE_HOURS
+    assert age_hours("2d 23h ago") < MIN_AGE_HOURS
 
 
 def test_select_settled_is_empty_when_every_match_is_fresh():
