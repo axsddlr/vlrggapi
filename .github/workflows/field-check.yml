@@ -57,8 +57,56 @@ jobs:
           path: field-report.json
           retention-days: 7
 
-      - name: Create issue on failure
+      # Damping. A coverage dip on a four-match sample can be a real vlr.gg data
+      # state (no stats recorded, TBD rows) rather than a parser break, and two
+      # of those already reached the issue tracker as false alarms (#254, #258).
+      # A scheduled failure only escalates when the previous *scheduled* run also
+      # failed: sampling artefacts rarely repeat, a parser break does every run.
+      # Cost: a real break is reported one cycle (~24h) later.
+      - name: Did the previous scheduled run fail too?
+        id: history
         if: steps.check.outcome == 'failure'
+        uses: actions/github-script@v9
+        with:
+          result-encoding: string
+          script: |
+            const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: "field-check.yml",
+              status: "completed",
+              per_page: 30,
+            });
+            const previous = runs
+              .filter((run) => run.id !== context.runId && run.event === "schedule")
+              .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
+
+            const repeated = Boolean(previous) && previous.conclusion === "failure";
+            core.info(
+              previous
+                ? `previous scheduled run ${previous.id}: ${previous.conclusion}`
+                : "no previous scheduled run"
+            );
+            core.setOutput("repeated", repeated ? "true" : "false");
+            return repeated ? "true" : "false";
+
+      - name: Note a single failed run without filing an issue
+        if: steps.check.outcome == 'failure' && steps.history.outputs.repeated != 'true'
+        run: |
+          {
+            echo "### Field coverage dipped, not escalated"
+            echo ""
+            echo "This run failed, but the previous scheduled run passed, so it is"
+            echo "not treated as a layout change yet (see the damping note in"
+            echo "field-check.yml). If the next scheduled run fails too, an issue"
+            echo "will be filed automatically."
+            echo ""
+            echo "The report is attached as the \`field-report\` artifact."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning::field coverage failed once; will escalate if the next scheduled run fails too"
+
+      - name: Create issue on failure
+        if: steps.check.outcome == 'failure' && steps.history.outputs.repeated == 'true'
         uses: actions/github-script@v9
         with:
           script: |
@@ -116,6 +164,28 @@ jobs:
                 lines.push(`- **${label}**: ${count}`);
               }
               lines.push("");
+              if (report.players_with_stats !== undefined) {
+                lines.push(
+                  `Players carrying stats: **${report.players_with_stats}** — a field ` +
+                  `empty only on matches with 0 with-stats is a data state, not a break.`
+                );
+                lines.push("");
+              }
+
+              const matches = report.matches || [];
+              if (matches.length) {
+                lines.push("### Sampled matches");
+                lines.push("");
+                lines.push("| Match | Age | Players | With stats |");
+                lines.push("|-------|-----|---------|------------|");
+                for (const m of matches) {
+                  lines.push(
+                    `| [${m.match_id}](https://www.vlr.gg/${m.match_id}/) | ` +
+                    `${m.age || "unknown"} | ${m.players} | **${m.with_stats}** |`
+                  );
+                }
+                lines.push("");
+              }
               lines.push("### How to fix");
               lines.push("");
               lines.push("1. Find the failing field's parser in `api/scrapers/`.");
@@ -163,8 +233,9 @@ jobs:
               });
             }
 
-      # `continue-on-error` keeps the report and issue steps running, but the
-      # job must still go red so a scheduled failure is not silent.
-      - name: Fail the run when coverage broke
-        if: steps.check.outcome == 'failure'
+      # `continue-on-error` keeps the report and issue steps running, but a
+      # repeated failure must still go red so it is not silent. A single dip
+      # stays green on purpose: the step above has already warned about it.
+      - name: Fail the run when coverage broke twice
+        if: steps.check.outcome == 'failure' && steps.history.outputs.repeated == 'true'
         run: exit 1
