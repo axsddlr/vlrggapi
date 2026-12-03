@@ -423,6 +423,7 @@ async def _collect_live() -> tuple[dict[str, list[dict]], dict]:
         }
         team_ids: list[str] = []
         player_ids: list[str] = []
+        meta["matches"] = []
 
         for match_id in match_ids:
             get_rate_limiter()._stores.clear()
@@ -432,6 +433,7 @@ async def _collect_live() -> tuple[dict[str, list[dict]], dict]:
             for team in detail.get("teams") or []:
                 if team.get("id") and team["id"] not in team_ids:
                     team_ids.append(str(team["id"]))
+            match_players: list[dict] = []
             for map_entry in detail.get("maps") or []:
                 collected["match details maps"].append(
                     {
@@ -441,14 +443,24 @@ async def _collect_live() -> tuple[dict[str, list[dict]], dict]:
                 )
                 for side in ("team1", "team2"):
                     for player in (map_entry.get("players") or {}).get(side) or []:
-                        collected["match details players"].append(
-                            {
-                                "name": player.get("name"),
-                                "agent": player.get("agent"),
-                                "rating": player.get("rating"),
-                                "acs": player.get("acs"),
-                            }
-                        )
+                        record = {
+                            "name": player.get("name"),
+                            "agent": player.get("agent"),
+                            "rating": player.get("rating"),
+                            "acs": player.get("acs"),
+                        }
+                        collected["match details players"].append(record)
+                        match_players.append(record)
+            # Per-match evidence: a match with no stats at all is a data state,
+            # not a broken field, and the report must say which is which.
+            meta["matches"].append(
+                {
+                    "match_id": match_id,
+                    "age": meta["match_ages"].get(match_id),
+                    "players": len(match_players),
+                    "with_stats": stat_records(match_players),
+                }
+            )
 
         for team_id in team_ids[:TEAMS]:
             get_rate_limiter()._stores.clear()
@@ -506,6 +518,10 @@ def _write_report(
         # A coverage failure on a freshly-played match is usually stats that
         # were not published yet, so record how old each sampled match was.
         "sampled_match_ages": dict((meta or {}).get("match_ages") or {}),
+        # Per-match evidence: how many players each match contributed and how
+        # many of those carried stats. A field that is empty only on matches
+        # with stats==0 is a data state; empty on the others is a break.
+        "matches": list((meta or {}).get("matches") or []),
         "failures": [
             {"endpoint": item.endpoint, "field": item.field,
              "present": item.present, "total": item.total,
@@ -532,6 +548,13 @@ def test_live_field_coverage():
     print("\nsampled match ages:")
     for match_id, stamp in (meta.get("match_ages") or {}).items():
         print(f"  {match_id}: {stamp}")
+
+    print("\nsampled matches (players / with stats):")
+    for row in meta.get("matches") or []:
+        print(
+            f"  {row['match_id']}: {row['players']}/{row['with_stats']} with stats"
+            f"  ({row['age']})"
+        )
 
     print("\nfield coverage:")
     for item in all_coverage:
