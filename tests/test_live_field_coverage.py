@@ -47,9 +47,15 @@ REPORT_PATH = os.environ.get("FIELD_REPORT_PATH", "")
 # Sampled live records per endpoint. Low on purpose: one match-details call
 # already yields 10 players x N maps, and every extra page is a request to
 # vlr.gg from a job that runs daily.
-MATCHES = 2
+MATCHES = 4
 TEAMS = 2
 PLAYERS = 2
+
+# vlr.gg renders the player table for matches it recorded no stats for, with
+# every value cell empty (#258). The stat-scoped rules measure only rows that
+# carry acs, so a sample with *no* such row is not evidence of health — it means
+# this run saw no stats at all, which must fail loudly instead of passing 0/0.
+MIN_STAT_RECORDS = 10
 
 # Per-player stats appear a while after a match ends: a match completed minutes
 # ago lists its maps but carries no ratings yet (measured 0/30 mid-matchday,
@@ -65,11 +71,21 @@ MIN_AGE_HOURS = 72
 
 @dataclass(frozen=True)
 class FieldRule:
-    """One field that must stay populated, with why its threshold is < 1.0."""
+    """One field that must stay populated, with why its threshold is < 1.0.
+
+    ``only_if`` names a sibling field that marks the record as carrying stats at
+    all. vlr.gg publishes the player table for matches it has no stats for, with
+    every value cell empty (#258), so "rating is empty" alone cannot distinguish
+    a broken rating parser from a match nobody recorded. Measured against
+    ``acs`` — present exactly when a player's stat row was recorded — the same
+    rule means "whenever we have stats, we have a rating", which is what a
+    parser break would violate.
+    """
 
     name: str
     threshold: float
     reason: str
+    only_if: str | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +101,7 @@ class Coverage:
     present: int
     total: int
     threshold: float
+    only_if: str | None = None
 
     @property
     def ratio(self) -> float:
@@ -97,9 +114,10 @@ class Coverage:
         return self.total > 0 and self.ratio >= self.threshold
 
     def describe(self) -> str:
+        scope = f" of records with {self.only_if}" if self.only_if else ""
         return (
-            f"{self.endpoint}: {self.field} {self.present}/{self.total} "
-            f"({self.ratio:.0%}, needs >= {self.threshold:.0%})"
+            f"{self.endpoint}: {self.field} {self.present}/{self.total}"
+            f"{scope} ({self.ratio:.0%}, needs >= {self.threshold:.0%})"
         )
 
 
@@ -139,7 +157,10 @@ SPECS: tuple[EndpointSpec, ...] = (
             FieldRule(
                 "rating",
                 0.95,
-                "settled matches carry a rating per player; sampled only >= 24h old",
+                "measured only over rows that carry acs: a match vlr.gg recorded "
+                "no stats for is not a parser break (#258), a row with acs but "
+                "no rating is",
+                only_if="acs",
             ),
             FieldRule("name", 1.0, "the player cell always carries the alias"),
         ),
@@ -204,21 +225,37 @@ def has_value(value) -> bool:
 
 
 def coverage(records: list[dict], spec: EndpointSpec) -> list[Coverage]:
-    """Coverage of every declared field across ``records``."""
-    return [
-        Coverage(
-            endpoint=spec.label,
-            field=rule.name,
-            present=sum(1 for record in records if has_value(record.get(rule.name))),
-            total=len(records),
-            threshold=rule.threshold,
+    """Coverage of every declared field across ``records``.
+
+    A rule with ``only_if`` is measured only over records that carry that
+    sibling field, so a match vlr.gg has no stats for cannot look like a broken
+    field parser.
+    """
+    result = []
+    for rule in spec.fields:
+        pool = records
+        if rule.only_if is not None:
+            pool = [r for r in records if has_value(r.get(rule.only_if))]
+        result.append(
+            Coverage(
+                endpoint=spec.label,
+                field=rule.name,
+                present=sum(1 for record in pool if has_value(record.get(rule.name))),
+                total=len(pool),
+                threshold=rule.threshold,
+                only_if=rule.only_if,
+            )
         )
-        for rule in spec.fields
-    ]
+    return result
 
 
 def failures(all_coverage: list[Coverage]) -> list[Coverage]:
     return [item for item in all_coverage if not item.ok]
+
+
+def stat_records(records: list[dict]) -> int:
+    """How many records actually carry stats (acs present)."""
+    return sum(1 for record in records if has_value(record.get("acs")))
 
 
 # ---------------------------------------------------------------------------
@@ -229,8 +266,8 @@ def failures(all_coverage: list[Coverage]) -> list[Coverage]:
 def test_fully_populated_payload_passes():
     spec = SPEC_BY_LABEL["match details players"]
     records = [
-        {"agent": "Viper", "rating": "1.23", "name": "Dillon"},
-        {"agent": "Jett", "rating": "1.05", "name": "Hasagi"},
+        {"agent": "Viper", "rating": "1.23", "acs": "260", "name": "Dillon"},
+        {"agent": "Jett", "rating": "1.05", "acs": "197", "name": "Hasagi"},
     ]
 
     result = coverage(records, spec)
@@ -243,9 +280,9 @@ def test_emptied_agent_column_fails_and_names_the_field():
     """The #247 shape: everything parses, agents are all empty strings."""
     spec = SPEC_BY_LABEL["match details players"]
     records = [
-        {"agent": "", "rating": "1.23", "name": "Dillon"},
-        {"agent": "   ", "rating": "1.15", "name": "Hasagi"},
-        {"agent": None, "rating": "0.97", "name": "wertlle"},
+        {"agent": "", "rating": "1.23", "acs": "260", "name": "Dillon"},
+        {"agent": "   ", "rating": "1.15", "acs": "197", "name": "Hasagi"},
+        {"agent": None, "rating": "0.97", "acs": "162", "name": "wertlle"},
     ]
 
     broken = failures(coverage(records, spec))
@@ -409,6 +446,7 @@ async def _collect_live() -> tuple[dict[str, list[dict]], dict]:
                                 "name": player.get("name"),
                                 "agent": player.get("agent"),
                                 "rating": player.get("rating"),
+                                "acs": player.get("acs"),
                             }
                         )
 
@@ -464,6 +502,7 @@ def _write_report(
             for item in all_coverage
         ],
         "sampled": {label: len(records) for label, records in collected.items()},
+        "players_with_stats": stat_records(collected.get("match details players", [])),
         # A coverage failure on a freshly-played match is usually stats that
         # were not published yet, so record how old each sampled match was.
         "sampled_match_ages": dict((meta or {}).get("match_ages") or {}),
@@ -497,6 +536,18 @@ def test_live_field_coverage():
     print("\nfield coverage:")
     for item in all_coverage:
         print(f"  {'ok  ' if item.ok else 'FAIL'} {item.describe()}")
+
+    players = collected["match details players"]
+    stats_seen = stat_records(players)
+    print(f"\nplayers with stats: {stats_seen}/{len(players)}")
+
+    # 0/0 on a stat-scoped rule proves nothing, so require the sample to have
+    # actually contained stats before trusting a pass.
+    assert stats_seen >= MIN_STAT_RECORDS, (
+        f"only {stats_seen}/{len(players)} sampled players carried stats; vlr.gg "
+        f"published none in this sample, so the stat-scoped rules had nothing "
+        f"to measure (needs >= {MIN_STAT_RECORDS})"
+    )
 
     broken = failures(all_coverage)
     assert not broken, "field coverage collapsed:\n  " + "\n  ".join(
@@ -549,3 +600,46 @@ def test_select_settled_is_empty_when_every_match_is_fresh():
     assert select_settled(results) == []
     for spec in SPECS:
         assert not coverage([], spec)[0].ok
+
+
+def test_stat_scoped_rule_ignores_rows_the_match_has_no_stats_for():
+    """#258: rows with no acs are a stat-less match, not a broken rating field."""
+    spec = SPEC_BY_LABEL["match details players"]
+    records = [
+        {"agent": "Fade", "rating": "1.20", "acs": "240", "name": "a"},
+        {"agent": "Omen", "rating": "0.95", "acs": "180", "name": "b"},
+        # vlr.gg rendered the table but recorded nothing for this match
+        {"agent": "Jett", "rating": "", "acs": "", "name": "c"},
+        {"agent": "Sage", "rating": "", "acs": "", "name": "d"},
+    ]
+
+    result = {item.field: item for item in coverage(records, spec)}
+
+    assert result["rating"].ok
+    assert result["rating"].total == 2  # only the rows that carried stats
+    assert result["name"].total == 4  # name is not stat-scoped
+    assert failures(list(result.values())) == []
+
+
+def test_stat_scoped_rule_still_catches_a_missing_rating_when_stats_exist():
+    spec = SPEC_BY_LABEL["match details players"]
+    records = [
+        {"agent": "Fade", "rating": "1.20", "acs": "240", "name": "a"},
+        {"agent": "Omen", "rating": "", "acs": "180", "name": "b"},
+    ]
+
+    broken = failures(coverage(records, spec))
+
+    assert [item.field for item in broken] == ["rating"]
+    assert broken[0].present == 1 and broken[0].total == 2
+    assert "of records with acs" in broken[0].describe()
+
+
+def test_stats_guard_rejects_a_sample_with_no_stats_at_all():
+    """0/0 on a stat-scoped rule must not read as healthy."""
+    records = [{"agent": "Jett", "rating": "", "acs": "", "name": f"p{i}"} for i in range(50)]
+
+    assert stat_records(records) == 0
+    assert stat_records(records) < MIN_STAT_RECORDS
+    # name still passes, which is exactly why the guard is needed
+    assert all(item.ok for item in coverage(records, SPEC_BY_LABEL["match details players"]) if item.field == "name")
