@@ -3,6 +3,12 @@ Scraper for VLR.GG search results.
 
 Uses vlr.gg's built-in search endpoint to find teams, players, events,
 and series by name. Results are categorized by entity type.
+
+vlr.gg redesigned this page in December 2026 (#261): results are now
+``<a class="sr-row">`` links pointing straight at the entity
+(``/player/9/tenz``) instead of ``.search-item`` cards wrapping a
+``/search/r/<type>/<id>/<slug>`` redirect. Both shapes are parsed, because the
+redirect form is still what archives and cached pages carry.
 """
 from urllib.parse import quote_plus
 
@@ -13,29 +19,131 @@ from utils.html_parsers import extract_text_content, normalize_image_url, parse_
 from utils.http_client import fetch_with_retries, get_http_client
 from utils.id_mapper import id_mapper
 
+# Path prefixes that name an entity type on the redesigned search page.
+_ENTITY_PREFIXES = ("player", "team", "event", "series")
+
+
+def _entity_from_href(href: str) -> tuple[str, str]:
+    """Return ``(entity_type, entity_id)`` for a search result href.
+
+    Handles both shapes in the wild:
+
+        /player/9/tenz                  → ("player", "9")     (current)
+        /search/r/player/9/idx          → ("player", "9")     (legacy redirect)
+
+    Anything else — a match row, a navigation link — is ``("unknown", "")``.
+    """
+    if not href:
+        return "unknown", ""
+
+    parts = [part for part in href.strip("/").split("/") if part]
+
+    # Legacy: /search/r/<type>/<id>/<slug>
+    if "r" in parts:
+        marker = parts.index("r")
+        rest = parts[marker + 1:]
+        if rest and rest[0] in _ENTITY_PREFIXES:
+            entity_id = rest[1] if len(rest) > 1 and rest[1].isdigit() else ""
+            return rest[0], entity_id
+
+    # Current: /<type>/<id>/<slug>
+    if parts and parts[0] in _ENTITY_PREFIXES:
+        entity_id = parts[1] if len(parts) > 1 and parts[1].isdigit() else ""
+        return parts[0], entity_id
+
+    return "unknown", ""
+
 
 def _extract_id_from_search_href(href: str) -> str:
-    """Extract numeric ID from a search redirect href like /search/r/player/9/idx."""
-    if not href:
-        return ""
-    parts = [p for p in href.strip("/").split("/") if p.isdigit()]
-    return parts[0] if parts else ""
+    """Extract numeric ID from a search result href."""
+    return _entity_from_href(href)[1]
 
 
 def _infer_type_from_href(href: str) -> str:
-    """Infer entity type from the search redirect URL path.
+    """Infer entity type from a search result href."""
+    return _entity_from_href(href)[0]
 
-    /search/r/player/9/idx  → player
-    /search/r/team/16647/idx → team
-    /search/r/event/...      → event
+
+def _first_text(node, *selectors: str) -> str:
+    for selector in selectors:
+        found = node.css_first(selector)
+        if found is not None:
+            text = extract_text_content(found)
+            if text:
+                return text
+    return ""
+
+
+def _first_img_src(node, *selectors: str) -> str:
+    for selector in selectors:
+        found = node.css_first(selector)
+        if found is not None:
+            src = found.attributes.get("src", "") or ""
+            if src:
+                return normalize_image_url(src)
+    return ""
+
+
+def parse_search_results(html) -> dict:
+    """Categorise search results from an already-parsed page.
+
+    Current markup (one ``.sr-row`` per result)::
+
+        <a class="sr-row" href="/player/9/tenz">
+          <img class="sr-thumb" src="...">
+          <span class="sr-main">
+            <span class="sr-title"><span class="sr-name">TenZ</span></span>
+            <span class="sr-sub">Tyson Ngo</span>
+          </span>
+          <span class="sr-count"><b>301</b> matches played</span>
+        </a>
+
+    Legacy markup is still accepted: ``.search-item`` cards whose title, desc and
+    thumb were ``.search-item-*``.
     """
-    if not href:
-        return "unknown"
-    parts = href.strip("/").split("/")
-    for i, part in enumerate(parts):
-        if part == "r" and i + 1 < len(parts):
-            return parts[i + 1]  # e.g., "player", "team", "event"
-    return "unknown"
+    rows = html.css(".sr-row") or html.css(".search-item")
+
+    players: list[dict] = []
+    teams: list[dict] = []
+    events: list[dict] = []
+
+    for row in rows:
+        entity_type, entity_id = _entity_from_href(row.attributes.get("href", ""))
+        if entity_type == "unknown":
+            continue  # match rows and navigation links are not search entities
+
+        name = _first_text(row, ".sr-name", ".search-item-title")
+        description = _first_text(row, ".sr-sub", ".search-item-desc")
+        img = _first_img_src(
+            row, "img.sr-thumb", ".sr-thumb img", ".search-item-thumb img"
+        )
+
+        # The old card put a status chip inside the title; the new row exposes an
+        # "alias: …" marker in the same spirit. Whichever is present becomes tag.
+        tag = _first_text(row, ".sr-alias")
+        if not tag:
+            title = row.css_first(".search-item-title")
+            if title is not None:
+                chip = title.css_first("span")
+                if chip is not None:
+                    tag = extract_text_content(chip)
+
+        entry = {
+            "id": entity_id,
+            "name": name,
+            "img": img,
+            "description": description,
+            "tag": tag,
+        }
+
+        if entity_type == "player":
+            players.append(entry)
+        elif entity_type == "team":
+            teams.append(entry)
+        elif entity_type in ("event", "series"):
+            events.append(entry)
+
+    return {"players": players, "teams": teams, "events": events}
 
 
 @handle_scraper_errors
@@ -56,71 +164,22 @@ async def vlr_search(query: str) -> dict:
         status = resp.status_code
         raise_for_upstream_status(status, f"search for '{query}'")
 
-        html = parse_html(resp.text)
+        results = parse_search_results(parse_html(resp.text))
 
-        players: list[dict] = []
-        teams: list[dict] = []
-        events: list[dict] = []
+        for team in results["teams"]:
+            id_mapper.register_team(team["name"], team["id"])
+        for event in results["events"]:
+            id_mapper.register_event(event["name"], event["id"])
 
-        # Result cards: all .wf-card elements except the search form (.mod-dark)
-        for card in html.css(".wf-card"):
-            cls = card.attributes.get("class", "")
-            if "mod-dark" in cls:
-                continue  # skip search form card
-
-            items = card.css(".search-item")
-            for item in items:
-                href = item.attributes.get("href", "")
-                entity_type = _infer_type_from_href(href)
-                entity_id = _extract_id_from_search_href(href)
-
-                name_elem = item.css_first(".search-item-title")
-                name = extract_text_content(name_elem) if name_elem else ""
-
-                desc_elem = item.css_first(".search-item-desc")
-                desc = extract_text_content(desc_elem) if desc_elem else ""
-
-                img_elem = item.css_first(".search-item-thumb img")
-                img = normalize_image_url(img_elem.attributes.get("src", "")) if img_elem else ""
-
-                # Tags (inactive, etc.) are inline spans within the title
-                tag = ""
-                if name_elem:
-                    tag_span = name_elem.css_first("span")
-                    if tag_span:
-                        tag = extract_text_content(tag_span)
-
-                entry = {
-                    "id": entity_id,
-                    "name": name,
-                    "img": img,
-                    "description": desc,
-                    "tag": tag,
-                }
-
-                if entity_type == "player":
-                    players.append(entry)
-                elif entity_type == "team":
-                    teams.append(entry)
-                    id_mapper.register_team(name, entity_id)
-                elif entity_type in ("event", "series"):
-                    events.append(entry)
-                    id_mapper.register_event(name, entity_id)
-
-        data = {
+        return {
             "data": {
                 "status": status,
                 "segments": {
                     "query": query.strip(),
-                    "results": {
-                        "players": players,
-                        "teams": teams,
-                        "events": events,
-                    },
+                    "results": results,
                 },
             }
         }
-        return data
 
     return await cache_manager.get_or_create_async(
         CACHE_TTL_SEARCH, build, "search", query.strip()

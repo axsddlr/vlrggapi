@@ -703,20 +703,33 @@ PAGE_CHECKS: ClassVar[list[PageCheck]] = [
         ],
     ),
     # --- Search -----------------------------------------------------------
+    # vlr.gg redesigned search in December 2026 (#261): result cards became
+    # .sr-row links pointing straight at the entity (before: .search-item cards
+    # wrapping a /search/r/<type>/<id> redirect). The parser still accepts the
+    # legacy card, but the check tracks the current markup.
     PageCheck(
         label="search",
         urls=[f"{VLR_BASE_URL}/search/?q=sentinels&type=all"],
         source="api/scrapers/search.py",
         anchors=[
-            ".wf-card",
+            ".sr-row",
         ],
         required=[
-            ".search-item",
-            ".search-item-title",
+            ".sr-name",
         ],
         optional=[
-            ".search-item-desc",
-            ".search-item-thumb img",
+            ".sr-sub",
+            ".sr-count",
+            "img.sr-thumb",
+            ".sr-alias",
+        ],
+        # Verified live on 2026-12-06 across 8 queries: .sr-alias renders only
+        # for a player whose current alias differs from the searched name, so a
+        # results page of teams and events carries none. Optional because the
+        # parser reads it when present; data_conditional because its absence is
+        # a property of the result set, not a markup change.
+        data_conditional=[
+            ".sr-alias",
         ],
     ),
     # --- Team sub-pages ---------------------------------------------------
