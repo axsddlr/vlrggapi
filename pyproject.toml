@@ -9,7 +9,7 @@ dependencies = [
     "httpx==0.28.1",
     "cachetools==7.3.3",
     "uvicorn==0.54.0",
-    "fastapi==0.164.0",
+    "fastapi==0.165.0",
     "selectolax==1.0.2",
     "tzdata>=2024.1; sys_platform == 'win32'",
 ]
