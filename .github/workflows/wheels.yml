@@ -1,0 +1,53 @@
+name: wheels
+
+# Issue #264. The base image moved to python:3.15.0-alpine (#232) and the Docker
+# smoke build failed on selectolax; after that fix it failed again a step later
+# on pydantic-core (#235). Two image builds to learn what a lockfile read says
+# first: which runtime package has no musllinux wheel for the target
+# interpreter, and which version does.
+#
+# scripts/check_wheels.py builds nothing and installs nothing - it reads the
+# export, the Dockerfile's FROM line and PyPI's wheel list. Runs only when the
+# inputs it reads change, so it costs nothing on ordinary PRs.
+on:
+  pull_request:
+    paths:
+      - uv.lock
+      - pyproject.toml
+      - Dockerfile
+      - scripts/check_wheels.py
+      - .github/workflows/wheels.yml
+  workflow_dispatch: # manual trigger
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wheels-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-wheels:
+    name: Wheels for the image target
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: false
+
+      # The same export the Dockerfile's `uv sync --no-dev` resolves, so dev
+      # tools (ruff ships py3-none-musllinux wheels, not cp315) stay out of it.
+      - name: Export runtime requirements
+        run: |
+          uv export --locked --no-dev --no-hashes --format requirements-txt \
+            > runtime-requirements.txt
+
+      - name: Check wheels for the Docker target
+        run: python scripts/check_wheels.py --requirements runtime-requirements.txt

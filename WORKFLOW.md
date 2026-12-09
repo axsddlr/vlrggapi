@@ -233,11 +233,13 @@ there is no "merge it back to dev too" step to forget.
 
 | Thing | Trigger | Guards |
 |---|---|---|
-| `ci.yml` | push / PR to `master` | tests on 3.11–3.14, ruff, `pip-audit`, Docker smoke on PRs, `:latest` image on release |
+| `ci.yml` | push / PR to `master` | tests on 3.11–3.15, ruff, `pip-audit`, Docker smoke on PRs, `:latest` image on release |
 | `codeql.yml` | push / PR to `master`, weekly | static analysis |
 | `dependency-review.yml` | PR to `master` | blocks PRs that add vulnerable deps |
 | `selector-check.yml` | daily + manual | vlr.gg markup still matches our selectors |
+| `field-check.yml` | daily + manual | sampled live responses still carry every field we parse (a layout change a selector check cannot see: values come back empty) |
 | `smoke.yml` | weekly + manual | vlr.gg is reachable and the API boots and answers locally |
+| `wheels.yml` | PR touching `uv.lock`, `pyproject.toml` or `Dockerfile` | every runtime package has a musllinux wheel for the image's Python, so the Docker build does not discover a source-only package first (#264) |
 | dependabot | weekly | opens PRs against `master` |
 
 All of them point at the same branch, which is the deployed branch. That is the
