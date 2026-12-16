@@ -6,10 +6,10 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
-    "httpx==0.28.1",
-    "cachetools==8.0.0",
-    "uvicorn==0.54.0",
-    "fastapi==0.165.0",
+    "httpx==0.29.0",
+    "cachetools==8.0.5",
+    "uvicorn==0.55.0",
+    "fastapi==0.165.2",
     "selectolax==1.0.2",
     "tzdata>=2024.1; sys_platform == 'win32'",
 ]
