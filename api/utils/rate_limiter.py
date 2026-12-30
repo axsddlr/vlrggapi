@@ -214,7 +214,7 @@ class SlidingWindowRateLimiter:
             return True, -1, 0
 
         limit, window = cfg
-        now = time.time()
+        now = time.monotonic()
         cutoff = now - window
         tier_store = self._stores[tier]
         store = tier_store[key]
@@ -223,7 +223,7 @@ class SlidingWindowRateLimiter:
             store.popleft()
 
         if len(store) >= limit:
-            retry_after = int(store[0] - (now - window)) if store else window
+            retry_after = max(1, int(store[0] - cutoff)) if store else window
             return False, 0, retry_after
 
         store.append(now)
